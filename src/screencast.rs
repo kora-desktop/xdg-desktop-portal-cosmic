@@ -10,7 +10,7 @@ use zbus::zvariant;
 
 use crate::screencast_dialog::{self, CaptureSources};
 use crate::screencast_thread::{CursorMode, ScreencastThread};
-use crate::wayland::{CaptureSource, WaylandHelper};
+use crate::wayland::{CaptureSource, LateWaylandHelper, WaylandHelper};
 use crate::{PortalResponse, Request, subscription};
 
 const CURSOR_MODE_HIDDEN: u32 = 1;
@@ -163,12 +163,12 @@ impl SessionData {
 }
 
 pub struct ScreenCast {
-    wayland_helper: WaylandHelper,
+    wayland_helper: LateWaylandHelper,
     tx: Sender<subscription::Event>,
 }
 
 impl ScreenCast {
-    pub fn new(wayland_helper: WaylandHelper, tx: Sender<subscription::Event>) -> Self {
+    pub fn new(wayland_helper: LateWaylandHelper, tx: Sender<subscription::Event>) -> Self {
         Self { wayland_helper, tx }
     }
 }
@@ -271,14 +271,15 @@ impl ScreenCast {
             };
 
             // XXX
-            let outputs = self.wayland_helper.outputs();
+            let wayland_helper = self.wayland_helper.get().await;
+            let outputs = wayland_helper.outputs();
             if outputs.is_empty() {
                 tracing::error!("No output");
                 return PortalResponse::Other;
             }
 
             let capture_sources = if let Some(capture_sources) =
-                persisted_capture_sources.and_then(|x| x.to_capture_sources(&self.wayland_helper))
+                persisted_capture_sources.and_then(|x| x.to_capture_sources(&wayland_helper))
             {
                 capture_sources
             } else {
@@ -289,7 +290,7 @@ impl ScreenCast {
                     app_id,
                     multiple,
                     source_types,
-                    &self.wayland_helper,
+                    &wayland_helper,
                 )
                 .await;
                 let Some(capture_sources) = resp else {
@@ -301,14 +302,14 @@ impl ScreenCast {
             // Use `FuturesOrdered` so streams are in consistent order
             let mut res_futures = FuturesOrdered::new();
             for output in &capture_sources.outputs {
-                let info = self.wayland_helper.output_info(output);
+                let info = wayland_helper.output_info(output);
                 let (position, size) = if let Some(info) = info {
                     (info.logical_position, info.logical_size.unwrap_or((0, 0)))
                 } else {
                     (Some((0, 0)), (0, 0))
                 };
                 res_futures.push_back(ScreencastThread::new(
-                    self.wayland_helper.clone(),
+                    wayland_helper.clone(),
                     CaptureSource::Output(output.clone()),
                     cursor_mode,
                     StreamProps {
@@ -319,7 +320,7 @@ impl ScreenCast {
                     },
                 ));
             }
-            let toplevel_infos = self.wayland_helper.toplevels();
+            let toplevel_infos = wayland_helper.toplevels();
             for foreign_toplevel in &capture_sources.toplevels {
                 let info = toplevel_infos
                     .iter()
@@ -335,7 +336,7 @@ impl ScreenCast {
                     (0, 0)
                 };
                 res_futures.push_back(ScreencastThread::new(
-                    self.wayland_helper.clone(),
+                    wayland_helper.clone(),
                     CaptureSource::Toplevel(foreign_toplevel.clone()),
                     cursor_mode,
                     StreamProps {
@@ -381,10 +382,8 @@ impl ScreenCast {
                 .collect();
             interface.get_mut().await.screencast_threads = screencast_threads;
 
-            let persisted_capture_sources = PersistedCaptureSources::from_capture_sources(
-                &self.wayland_helper,
-                &capture_sources,
-            );
+            let persisted_capture_sources =
+                PersistedCaptureSources::from_capture_sources(&wayland_helper, &capture_sources);
 
             PortalResponse::Success(StartResult {
                 streams,

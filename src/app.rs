@@ -10,7 +10,9 @@ use cosmic_client_toolkit::sctk::shell::wlr_layer;
 use std::collections::HashMap;
 use wayland_client::{Connection, Proxy, protocol::wl_output::WlOutput};
 
-pub(crate) fn run() -> cosmic::iced::Result {
+pub(crate) fn run(
+    wayland_helper_tx: tokio::sync::watch::Sender<Option<crate::wayland::WaylandHelper>>,
+) -> cosmic::iced::Result {
     let settings = cosmic::app::Settings::default()
         .no_main_window(true)
         .exit_on_close(false);
@@ -18,6 +20,7 @@ pub(crate) fn run() -> cosmic::iced::Result {
     let flags = Flags {
         config,
         config_handler,
+        wayland_helper_tx,
     };
     cosmic::app::run::<CosmicPortal>(settings, flags)
 }
@@ -41,6 +44,8 @@ pub struct CosmicPortal {
     pub location_options: Vec<String>,
     pub prev_rectangle: Option<screenshot::Rect>,
     pub wayland_helper: Option<crate::wayland::WaylandHelper>,
+    /// Hands the helper to the portal's bus objects once it exists.
+    pub wayland_helper_tx: tokio::sync::watch::Sender<Option<crate::wayland::WaylandHelper>>,
 
     pub outputs: Vec<OutputState>,
     pub active_output: Option<WlOutput>,
@@ -77,6 +82,7 @@ pub enum Msg {
 pub struct Flags {
     pub config_handler: Option<cosmic_config::Config>,
     pub config: config::Config,
+    pub wayland_helper_tx: tokio::sync::watch::Sender<Option<crate::wayland::WaylandHelper>>,
 }
 
 impl cosmic::Application for CosmicPortal {
@@ -101,6 +107,7 @@ impl cosmic::Application for CosmicPortal {
         Flags {
             config_handler,
             config,
+            wayland_helper_tx,
         }: Self::Flags,
     ) -> (Self, cosmic::iced::Task<cosmic::Action<Self::Message>>) {
         core.set_app_type(cosmic::core::AppType::System);
@@ -120,6 +127,7 @@ impl cosmic::Application for CosmicPortal {
                 outputs: Default::default(),
                 active_output: Default::default(),
                 wayland_helper: None,
+                wayland_helper_tx,
                 tx: None,
                 dummy_id,
             },
@@ -192,7 +200,9 @@ impl cosmic::Application for CosmicPortal {
                     && let Some(backend) = wl_output.backend().upgrade()
                 {
                     let conn = Connection::from_backend(backend);
-                    self.wayland_helper = Some(crate::wayland::WaylandHelper::new(conn));
+                    let helper = crate::wayland::WaylandHelper::new(conn);
+                    self.wayland_helper_tx.send_replace(Some(helper.clone()));
+                    self.wayland_helper = Some(helper);
                 }
 
                 match o_event {
@@ -320,9 +330,7 @@ impl cosmic::Application for CosmicPortal {
             },
             _ => None,
         })];
-        if let Some(wayland_helper) = self.wayland_helper.clone() {
-            subscriptions.push(subscription::portal_subscription(wayland_helper).map(Msg::Portal));
-        }
+        subscriptions.push(subscription::portal_subscription().map(Msg::Portal));
         for (id, (_args, dialog)) in self.file_choosers.iter() {
             let id = *id;
             subscriptions.push(

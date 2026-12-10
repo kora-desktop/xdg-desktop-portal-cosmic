@@ -1,12 +1,14 @@
 // contains the subscription which sends portal events and response channels to iced.
 
 use std::any::TypeId;
-use std::hash::Hash;
+use std::sync::Mutex;
+use std::thread;
 
 use cosmic::cosmic_theme::palette::Srgba;
 use cosmic::iced::Subscription;
 use futures::{SinkExt, StreamExt, future};
-use tokio::sync::mpsc::Receiver;
+use tokio::sync::mpsc::{Receiver, Sender};
+use tokio::sync::oneshot;
 use zbus::{Connection, fdo, zvariant};
 
 use crate::access::Access;
@@ -38,25 +40,79 @@ pub enum State {
     Waiting(Connection, Receiver<Event>),
 }
 
-pub(crate) fn portal_subscription(
-    helper: wayland::WaylandHelper,
-) -> cosmic::iced::Subscription<Event> {
+/// What the bus thread hands the UI once the portal owns its name.
+pub struct Bus {
+    connection: Connection,
+    tx: Sender<Event>,
+    events: Receiver<Event>,
+    name_lost: fdo::NameLostStream,
+}
+
+static BUS: Mutex<Option<oneshot::Receiver<Bus>>> = Mutex::new(None);
+
+/// Serves the portal and takes its bus name on a thread of its own, before the UI
+/// starts: xdg-desktop-portal waits for each backend in turn when it starts, and
+/// apps wait for it. A call that needs the compositor waits for the UI instead.
+pub(crate) fn start_bus(wayland_helper: wayland::LateWaylandHelper) {
+    let (done, handoff) = oneshot::channel();
+    *BUS.lock().unwrap() = Some(handoff);
+    thread::spawn(move || {
+        let runtime = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(runtime) => runtime,
+            Err(err) => return tracing::error!("portal bus runtime: {err}"),
+        };
+        runtime.block_on(async move {
+            match serve(wayland_helper).await {
+                Ok(bus) => {
+                    _ = done.send(bus);
+                    // The connection's tasks run on this runtime.
+                    future::pending::<()>().await
+                }
+                Err(err) => tracing::error!("Failed to serve the portal: {err:?}"),
+            }
+        });
+    });
+}
+
+async fn serve(wayland_helper: wayland::LateWaylandHelper) -> anyhow::Result<Bus> {
+    let (tx, events) = tokio::sync::mpsc::channel(10);
+    let connection = zbus::connection::Builder::session()?
+        .serve_at(DBUS_PATH, Access::new(wayland_helper.clone(), tx.clone()))?
+        .serve_at(DBUS_PATH, FileChooser::new(tx.clone()))?
+        .serve_at(
+            DBUS_PATH,
+            Screenshot::new(wayland_helper.clone(), tx.clone()),
+        )?
+        .serve_at(DBUS_PATH, ScreenCast::new(wayland_helper, tx.clone()))?
+        .serve_at(DBUS_PATH, Settings::new())?
+        .build()
+        .await?;
+
+    // Create name lost stream before requesting name
+    let dbus = fdo::DBusProxy::new(&connection).await?;
+    let name_lost = dbus.receive_name_lost().await?;
+
+    connection.request_name(DBUS_NAME).await?;
+    Ok(Bus {
+        connection,
+        tx,
+        events,
+        name_lost,
+    })
+}
+
+pub(crate) fn portal_subscription() -> cosmic::iced::Subscription<Event> {
     struct ConfigSubscription;
-    struct Wrapper {
-        helper: wayland::WaylandHelper,
-    }
-    impl Hash for Wrapper {
-        fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-            std::any::TypeId::of::<wayland::WaylandHelper>().hash(state);
-        }
-    }
+    struct PortalSubscription;
     Subscription::batch([
-        Subscription::run_with(Wrapper { helper }, |Wrapper { helper }| {
-            let helper = helper.clone();
+        Subscription::run_with(TypeId::of::<PortalSubscription>(), |_| {
             cosmic::iced::stream::channel(10, |mut output| async move {
                 let mut state = State::Init;
                 loop {
-                    if let Err(err) = process_changes(&mut state, &mut output, &helper).await {
+                    if let Err(err) = process_changes(&mut state, &mut output).await {
                         tracing::debug!("Portal Subscription Error: {:?}", err);
                         future::pending::<()>().await;
                     }
@@ -81,38 +137,16 @@ pub(crate) fn portal_subscription(
 pub(crate) async fn process_changes(
     state: &mut State,
     output: &mut futures::channel::mpsc::Sender<Event>,
-    wayland_helper: &wayland::WaylandHelper,
 ) -> anyhow::Result<()> {
     match state {
         State::Init => {
-            let (tx, rx) = tokio::sync::mpsc::channel(10);
-
-            let connection = zbus::connection::Builder::session()?
-                .serve_at(DBUS_PATH, Access::new(wayland_helper.clone(), tx.clone()))?
-                .serve_at(DBUS_PATH, FileChooser::new(tx.clone()))?
-                .serve_at(
-                    DBUS_PATH,
-                    Screenshot::new(wayland_helper.clone(), tx.clone()),
-                )?
-                .serve_at(
-                    DBUS_PATH,
-                    ScreenCast::new(wayland_helper.clone(), tx.clone()),
-                )?
-                .serve_at(DBUS_PATH, Settings::new())?
-                .build()
+            let handoff = BUS.lock().unwrap().take();
+            let bus = handoff
+                .ok_or_else(|| anyhow::anyhow!("the portal bus was handed over already"))?
                 .await?;
-
-            // Create name lost stream before requesting name
-            let dbus = fdo::DBusProxy::new(&connection).await?;
-            tokio::spawn(name_lost_task(
-                dbus.receive_name_lost().await?,
-                output.clone(),
-            ));
-
-            connection.request_name(DBUS_NAME).await?;
-
-            _ = output.send(Event::Init(tx)).await;
-            *state = State::Waiting(connection, rx);
+            tokio::spawn(name_lost_task(bus.name_lost, output.clone()));
+            _ = output.send(Event::Init(bus.tx)).await;
+            *state = State::Waiting(bus.connection, bus.events);
         }
         State::Waiting(conn, rx) => {
             while let Some(event) = rx.recv().await {
