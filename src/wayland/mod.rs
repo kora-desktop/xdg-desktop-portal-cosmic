@@ -115,6 +115,59 @@ pub struct WaylandHelper {
     inner: Arc<WaylandHelperInner>,
 }
 
+impl std::fmt::Debug for WaylandHelper {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WaylandHelper").finish_non_exhaustive()
+    }
+}
+
+/// The helper the UI makes once its Wayland connection is up. The portal takes
+/// its bus name before that, so a call that needs the compositor waits here.
+pub type LateWaylandHelper = Late<WaylandHelper>;
+
+/// A value that arrives after the objects that need it were made.
+#[derive(Clone)]
+pub struct Late<T>(tokio::sync::watch::Receiver<Option<T>>);
+
+impl<T: Clone> Late<T> {
+    pub fn channel() -> (tokio::sync::watch::Sender<Option<T>>, Self) {
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        (tx, Self(rx))
+    }
+
+    pub async fn get(&self) -> T {
+        let mut rx = self.0.clone();
+        // Drop the borrow before awaiting again: it holds a lock.
+        let value = rx
+            .wait_for(Option::is_some)
+            .await
+            .ok()
+            .and_then(|v| v.clone());
+        match value {
+            Some(value) => value,
+            // The UI ended without one, and the portal with it.
+            None => std::future::pending().await,
+        }
+    }
+}
+
+#[cfg(test)]
+mod late_tests {
+    use super::Late;
+    use futures::FutureExt;
+
+    #[tokio::test]
+    async fn a_call_before_the_value_waits_for_it() {
+        let (tx, late) = Late::<u32>::channel();
+        let call = late.get();
+        futures::pin_mut!(call);
+        assert!((&mut call).now_or_never().is_none());
+        tx.send_replace(Some(7));
+        assert_eq!(call.await, 7);
+        assert_eq!(late.get().await, 7);
+    }
+}
+
 struct AppData {
     wayland_helper: WaylandHelper,
     registry_state: RegistryState,

@@ -28,7 +28,7 @@ use zbus::zvariant;
 use crate::app::{CosmicPortal, OutputState};
 use crate::config::screenshot::ImageSaveLocation;
 use crate::config::{self};
-use crate::wayland::{CaptureSource, ShmImage, WaylandHelper};
+use crate::wayland::{CaptureSource, LateWaylandHelper, ShmImage};
 use crate::widget::keyboard_wrapper::KeyboardWrapper;
 use crate::widget::rectangle_selection::DragState;
 use crate::{PortalResponse, fl, subscription};
@@ -173,12 +173,12 @@ pub struct RectDimension {
 }
 
 pub struct Screenshot {
-    wayland_helper: WaylandHelper,
+    wayland_helper: LateWaylandHelper,
     tx: Sender<subscription::Event>,
 }
 
 impl Screenshot {
-    pub fn new(wayland_helper: WaylandHelper, tx: Sender<subscription::Event>) -> Self {
+    pub fn new(wayland_helper: LateWaylandHelper, tx: Sender<subscription::Event>) -> Self {
         Self { wayland_helper, tx }
     }
 
@@ -186,7 +186,7 @@ impl Screenshot {
         &self,
         outputs: &[Output],
     ) -> anyhow::Result<HashMap<String, Vec<ScreenshotImage>>> {
-        let wayland_helper = self.wayland_helper.clone();
+        let wayland_helper = self.wayland_helper.get().await;
         Ok(outputs
             .iter()
             .map(move |Output { output, name, .. }| {
@@ -212,7 +212,7 @@ impl Screenshot {
     ) -> anyhow::Result<HashMap<String, ScreenshotImage>> {
         // collect screenshots from each output
 
-        let wayland_helper = self.wayland_helper.clone();
+        let wayland_helper = self.wayland_helper.get().await;
 
         let mut map = HashMap::with_capacity(outputs.len());
         for Output {
@@ -305,7 +305,7 @@ impl Screenshot {
         app_id: &str,
         workspace: Option<&HashMap<String, String>>,
     ) -> anyhow::Result<PathBuf> {
-        let wayland_helper = self.wayland_helper.clone();
+        let wayland_helper = self.wayland_helper.get().await;
         let scratch = workspace
             .and_then(|dirs| {
                 dirs.get("XDG_CACHE_HOME")
@@ -515,8 +515,9 @@ impl Screenshot {
 
         // TODO create handle, show dialog
         let mut outputs = Vec::new();
-        for output in self.wayland_helper.outputs() {
-            let Some(info) = self.wayland_helper.output_info(&output) else {
+        let wayland_helper = self.wayland_helper.get().await;
+        for output in wayland_helper.outputs() {
+            let Some(info) = wayland_helper.output_info(&output) else {
                 tracing::warn!("Output {:?} has no info", output);
                 continue;
             };

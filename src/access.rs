@@ -15,7 +15,7 @@ use tokio::sync::mpsc::Sender;
 use zbus::zvariant;
 
 use crate::app::CosmicPortal;
-use crate::wayland::WaylandHelper;
+use crate::wayland::LateWaylandHelper;
 use crate::widget::keyboard_wrapper::KeyboardWrapper;
 use crate::widget::lucide;
 use crate::{PortalResponse, fl, subscription};
@@ -51,12 +51,12 @@ pub struct AccessDialogResult {
 }
 
 pub struct Access {
-    wayland_helper: WaylandHelper,
+    wayland_helper: LateWaylandHelper,
     tx: Sender<subscription::Event>,
 }
 
 impl Access {
-    pub fn new(wayland_helper: WaylandHelper, tx: Sender<subscription::Event>) -> Self {
+    pub fn new(wayland_helper: LateWaylandHelper, tx: Sender<subscription::Event>) -> Self {
         Self { wayland_helper, tx }
     }
 }

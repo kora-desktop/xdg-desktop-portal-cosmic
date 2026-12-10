@@ -366,7 +366,9 @@ fn main() -> cosmic::iced::Result {
 
     localize::localize();
 
-    let result = app::run();
+    let (wayland_helper_tx, wayland_helper) = wayland::LateWaylandHelper::channel();
+    subscription::start_bus(wayland_helper);
+    let result = app::run(wayland_helper_tx);
     // The event loop also fails when the compositor goes away, as it does at sign-out.
     if result.is_err()
         && let Some(err) = wayland::connection_error()
