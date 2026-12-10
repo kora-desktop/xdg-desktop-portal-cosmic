@@ -138,7 +138,11 @@ impl<T: Clone> Late<T> {
     pub async fn get(&self) -> T {
         let mut rx = self.0.clone();
         // Drop the borrow before awaiting again: it holds a lock.
-        let value = rx.wait_for(Option::is_some).await.ok().and_then(|v| v.clone());
+        let value = rx
+            .wait_for(Option::is_some)
+            .await
+            .ok()
+            .and_then(|v| v.clone());
         match value {
             Some(value) => value,
             // The UI ended without one, and the portal with it.
